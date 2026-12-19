@@ -166,7 +166,8 @@ def load_state():
         except Exception:
             pass
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    return {"since": now, "seen": [], "last_run": now}, None
+    start = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 1200))
+    return {"since": start, "seen": [], "last_run": now}, None
 
 
 def save_state(state, sha):
@@ -251,7 +252,9 @@ def part2_new_reductions():
             issue(f"LTS candidate steps {state['last_run']}", body)
     else:
         say("no new reduction commits (status %s)" % st)
-        # still persist last_run occasionally? skip to avoid commit churn
+    # persist the state on first run (sha None) or when anything new was seen
+    if sha is None or new_shas:
+        save_state(state, sha)
     return 0
 
 
