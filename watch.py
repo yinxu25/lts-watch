@@ -258,10 +258,33 @@ def part2_new_reductions():
     return 0
 
 
+def dispatch_next():
+    st, d = req("POST", f"/repos/{SELF}/actions/workflows/watch.yml/dispatches", {"ref": "main"}, token=TOKEN)
+    say("redispatch -> %s %s" % (st, str(d)[:200]))
+    return st
+
+
 def main():
     say("lts-watch start " + time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()))
     if not TOKEN:
         say("no token"); return 1
+    if os.environ.get("WATCH_LOOP") == "1":
+        rounds = int(os.environ.get("WATCH_ROUNDS", "28"))
+        delay = int(os.environ.get("WATCH_SLEEP", "600"))
+        for i in range(rounds):
+            say("loop round %d/%d %s" % (i + 1, rounds, time.strftime("%H:%M:%S UTC", time.gmtime())))
+            try:
+                part1_claims()
+            except Exception as e:
+                say("part1 error: %r" % (e,))
+            try:
+                part2_new_reductions()
+            except Exception as e:
+                say("part2 error: %r" % (e,))
+            if i < rounds - 1:
+                time.sleep(delay)
+        dispatch_next()
+        return 0
     try:
         part1_claims()
     except Exception as e:
