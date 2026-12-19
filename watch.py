@@ -234,7 +234,7 @@ def part2_new_reductions():
                 fn = f.get("filename", "")
                 if not (fn.startswith("reductions/") and fn.endswith(".lean")):
                     continue
-                raw, code = req("GET", f"/repos/{UP}/contents/{fn}?ref={c['sha']}", raw=True)
+                code, raw = req("GET", f"/repos/{UP}/contents/{fn}?ref={c['sha']}", raw=True)
                 if code != 200 or not isinstance(raw, str) or len(raw) < 10:
                     continue
                 base = os.path.basename(fn)[:-5]
