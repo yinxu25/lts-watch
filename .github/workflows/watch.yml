@@ -1,13 +1,15 @@
 name: lts-watch
 
 on:
-  schedule:
-    - cron: '*/10 * * * *'
   workflow_dispatch:
 
 permissions:
   contents: write
   issues: write
+
+concurrency:
+  group: lts-watch-loop
+  cancel-in-progress: false
 
 jobs:
   watch:
