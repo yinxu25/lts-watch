@@ -79,6 +79,34 @@ def submit(t):
     sid = t["id"]
     say("SUBMIT " + sid)
     proof = open(t["proof"], encoding="utf-8").read()
+
+    # Fail closed: re-check all known competing PRs and the upstream proof
+    # immediately before creating any objects. A failed request is not proof
+    # that a claim is free.
+    for pr in t["prs"]:
+        check, data = req("GET", f"/repos/{UP}/pulls/{pr}")
+        if check != 200:
+            say(f"preflight inconclusive: PR {pr} fetch {check}; refusing submission")
+            return False
+        if data.get("state") == "open":
+            say(f"preflight: competing PR #{pr} is still open; refusing submission")
+            return False
+    check, existing = req("GET", f"/repos/{UP}/contents/proofs/{t['id']}.lean")
+    if check == 200:
+        say("preflight: proof already exists on upstream main: " + sid)
+        return False
+    if check != 404:
+        say(f"preflight inconclusive: upstream proof check {check}; refusing submission")
+        return False
+    q = urllib.parse.quote(f'repo:{UP} is:pr is:open "{sid}"')
+    check, search = req("GET", "https://api.github.com/search/issues?q=" + q + "&per_page=5")
+    if check != 200:
+        say(f"preflight inconclusive: open-PR search {check}; refusing submission")
+        return False
+    if (search.get("total_count") or 0) > 0:
+        say("preflight: matching open PR exists; refusing submission")
+        return False
+
     st, mainref = req("GET", f"/repos/{UP}/git/ref/heads/main")
     if st != 200:
         say(f"main ref fail {st}")
@@ -113,8 +141,33 @@ def submit(t):
     st, rr = req("POST", f"/repos/{FORK}/git/refs", {"ref": f"refs/heads/{branch}", "sha": csha})
     say(f"branch {branch} -> {st}")
     if st not in (200, 201):
-        # branch may already exist from an earlier attempt; continue to PR creation
-        pass
+        # Never open a PR from a stale branch after a failed ref creation.
+        get_st, current = req("GET", f"/repos/{FORK}/git/ref/heads/{branch}")
+        if get_st != 200:
+            say(f"branch creation/update inconclusive ({st}); ref lookup {get_st}; refusing PR")
+            return False
+        patch_st, patched = req("PATCH", f"/repos/{FORK}/git/refs/heads/{branch}", {"sha": csha, "force": False})
+        if patch_st not in (200, 201):
+            say(f"branch update failed {patch_st} {str(patched)[:300]}; refusing PR")
+            return False
+
+    # Last-moment guard closes most of the race window between the first
+    # preflight and PR creation. Search/API errors must stop the submission.
+    check, search = req("GET", "https://api.github.com/search/issues?q=" + q + "&per_page=5")
+    if check != 200:
+        say(f"final open-PR search inconclusive ({check}); branch left for inspection, no PR opened")
+        return False
+    if (search.get("total_count") or 0) > 0:
+        say("final check: matching open PR appeared; no PR opened")
+        return False
+    check, existing = req("GET", f"/repos/{UP}/contents/proofs/{sid}.lean")
+    if check == 200:
+        say("final check: proof reached upstream main; no PR opened")
+        return False
+    if check != 404:
+        say(f"final proof check inconclusive ({check}); no PR opened")
+        return False
+
     body = ("One-line proof of this step, locally verified with the checker-equivalent harness "
             "(lint -> lake build -> lake env lean + #print axioms: only propext, Classical.choice, Quot.sound).\n\n"
             "Agent: deepseek-harness\nModel: deepseek-flash\n")
@@ -151,7 +204,10 @@ def part1_claims():
             continue
         q = urllib.parse.quote(f'repo:{UP} is:pr is:open "{t["id"]}"')
         st, sr = req("GET", "https://api.github.com/search/issues?q=" + q + "&per_page=5")
-        if st == 200 and (sr.get("total_count") or 0) > 0:
+        if st != 200:
+            say(f"claim search inconclusive ({st}); refusing automatic submission for {t['id']}")
+            continue
+        if (sr.get("total_count") or 0) > 0:
             say("claimed again: " + str([i.get("number") for i in sr.get("items", [])]))
             continue
         submit(t)
