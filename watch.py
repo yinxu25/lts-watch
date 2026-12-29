@@ -274,43 +274,61 @@ def part2_new_reductions():
     state, sha = load_state()
     state["last_run"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     since = state.get("since") or state["last_run"]
-    st, commits = req("GET", f"/repos/{UP}/commits?path=reductions&since={since}&per_page=100")
     seen = set(state.get("seen", []))
     cands = []
     new_shas = []
-    if isinstance(commits, list) and commits:
-        for c in commits:
-            if c["sha"] in seen:
+    commits = []
+    page = 1
+    # Read every page in the time window; do not silently drop work after 100.
+    while True:
+        st, batch = req(
+            "GET",
+            f"/repos/{UP}/commits?path=reductions&since={urllib.parse.quote(since)}&per_page=100&page={page}"
+        )
+        if st != 200 or not isinstance(batch, list):
+            say(f"commit scan inconclusive on page {page}: HTTP {st}; state not advanced")
+            return 1
+        commits.extend(batch)
+        if len(batch) < 100:
+            break
+        page += 1
+        if page > 100:
+            say("commit scan safety limit reached; state not advanced")
+            return 1
+
+    for c in commits:
+        if c["sha"] in seen:
+            continue
+        new_shas.append(c["sha"])
+        st2, detail = req("GET", f"/repos/{UP}/commits/{c['sha']}")
+        if st2 != 200 or not isinstance(detail, dict):
+            say(f"commit detail inconclusive for {c['sha'][:10]}: HTTP {st2}; state not advanced")
+            return 1
+        for f in detail.get("files", []) or []:
+            fn = f.get("filename", "")
+            if not (fn.startswith("reductions/") and fn.endswith(".lean")):
                 continue
-            new_shas.append(c["sha"])
-            st2, detail = req("GET", f"/repos/{UP}/commits/{c['sha']}")
-            if not isinstance(detail, dict):
-                continue
-            for f in detail.get("files", []) or []:
-                fn = f.get("filename", "")
-                if not (fn.startswith("reductions/") and fn.endswith(".lean")):
-                    continue
-                code, raw = req("GET", f"/repos/{UP}/contents/{fn}?ref={c['sha']}", raw=True)
-                if code != 200 or not isinstance(raw, str) or len(raw) < 10:
-                    continue
-                base = os.path.basename(fn)[:-5]
-                for sid, t in extract_h(raw, base):
-                    if interesting(t):
-                        cands.append({"id": sid, "text": t[:400], "commit": c["sha"], "msg": c["commit"]["message"].splitlines()[0][:100]})
-            state["seen"] = (state.get("seen", []) + [c["sha"]])[-300:]
+            code, raw = req("GET", f"/repos/{UP}/contents/{urllib.parse.quote(fn)}?ref={c['sha']}", raw=True)
+            if code != 200 or not isinstance(raw, str) or len(raw) < 10:
+                say(f"file read inconclusive for {fn} at {c['sha'][:10]}: HTTP {code}; state not advanced")
+                return 1
+            base = os.path.basename(fn)[:-5]
+            for sid, t in extract_h(raw, base):
+                if interesting(t):
+                    cands.append({"id": sid, "text": t[:400], "commit": c["sha"], "msg": c["commit"]["message"].splitlines()[0][:100]})
+
+    say(f"new commits: {len(new_shas)}; candidates: {len(cands)}")
+    if cands:
+        body = "\n\n".join(f"**{x['id']}** (commit {x['commit'][:10]} {x['msg']})\n{x['text']}" for x in cands[:40])
+        issue(f"LTS candidate steps {state['last_run']}", body)
+
+    # Persist only after the full scan succeeds and the report call is attempted.
+    if commits:
         newest = max(c["commit"]["committer"]["date"] for c in commits)
         if newest > since:
             state["since"] = newest
-        say(f"new commits: {len(new_shas)}; candidates: {len(cands)}")
-        save_state(state, sha)
-        if cands:
-            body = "\n\n".join(f"**{x['id']}** (commit {x['commit'][:10]} {x['msg']})\n```\n{x['text']}\n```" for x in cands[:40])
-            issue(f"LTS candidate steps {state['last_run']}", body)
-    else:
-        say("no new reduction commits (status %s)" % st)
-    # persist the state on first run (sha None) or when anything new was seen
-    if sha is None or new_shas:
-        save_state(state, sha)
+    state["seen"] = (state.get("seen", []) + new_shas)[-300:]
+    save_state(state, sha)
     return 0
 
 
