@@ -75,9 +75,42 @@ def issue(title, body):
     say(f"issue -> {st} {d.get('html_url') if isinstance(d, dict) else d}")
 
 
+def claim_state(sid):
+    """True = claimed by a PR, False = no claim found, None = uncertain (do not submit).
+
+    GitHub's search index can lag a few minutes behind a freshly created PR, so after
+    a zero search result we also scan recently updated issues/PRs through the ordinary
+    REST issues endpoint (which is not search-indexed).  Any API failure is reported as
+    uncertain and the caller must not submit.
+    """
+    q = urllib.parse.quote(f'repo:{UP} is:pr "{sid}"')
+    st, sr = req("GET", "https://api.github.com/search/issues?q=" + q + "&per_page=5")
+    if st != 200 or not isinstance(sr, dict) or "total_count" not in sr:
+        say(f"claim search failed ({st}) for {sid}")
+        return None
+    if (sr.get("total_count") or 0) > 0:
+        say("claimed: " + str([i.get("number") for i in sr.get("items", [])]))
+        return True
+    since = urllib.parse.quote(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600)))
+    st2, items = req("GET", f"https://api.github.com/repos/{UP}/issues?state=all&since={since}&per_page=100")
+    if st2 != 200 or not isinstance(items, list):
+        say(f"recent issues scan failed ({st2}) for {sid}")
+        return None
+    for it in items:
+        if "pull_request" in it and sid in it.get("title", ""):
+            say("fresh claim PR (REST issues since): " + str(it.get("number")))
+            return True
+    return False
+
+
 def submit(t):
     sid = t["id"]
     say("SUBMIT " + sid)
+    # final claim recheck immediately before doing any write; uncertain -> abort
+    cs = claim_state(sid)
+    if cs is not False:
+        say(f"final claim recheck: state={cs} -> abort submission")
+        return False
     proof = open(t["proof"], encoding="utf-8").read()
     st, mainref = req("GET", f"/repos/{UP}/git/ref/heads/main")
     if st != 200:
@@ -149,10 +182,11 @@ def part1_claims():
         if st == 200:
             say("already on main: " + t["id"])
             continue
-        q = urllib.parse.quote(f'repo:{UP} is:pr is:open "{t["id"]}"')
-        st, sr = req("GET", "https://api.github.com/search/issues?q=" + q + "&per_page=5")
-        if st == 200 and (sr.get("total_count") or 0) > 0:
-            say("claimed again: " + str([i.get("number") for i in sr.get("items", [])]))
+        if st != 404:
+            say(f"main check inconclusive ({st}) for {t['id']} -> skip")
+            continue
+        if claim_state(t["id"]) is not False:
+            say("claim check inconclusive or claimed: " + t["id"] + " -> skip")
             continue
         submit(t)
 
@@ -218,7 +252,16 @@ def part2_new_reductions():
     state, sha = load_state()
     state["last_run"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     since = state.get("since") or state["last_run"]
-    st, commits = req("GET", f"/repos/{UP}/commits?path=reductions&since={since}&per_page=100")
+    # paginate: a busy window can contain more than the first 100 commits
+    commits = []
+    st = 0
+    for page in range(1, 11):
+        st, page_commits = req("GET", f"/repos/{UP}/commits?path=reductions&since={since}&per_page=100&page={page}")
+        if not isinstance(page_commits, list) or not page_commits:
+            break
+        commits.extend(page_commits)
+        if len(page_commits) < 100:
+            break
     seen = set(state.get("seen", []))
     cands = []
     new_shas = []
@@ -245,6 +288,7 @@ def part2_new_reductions():
         newest = max(c["commit"]["committer"]["date"] for c in commits)
         if newest > since:
             state["since"] = newest
+        cands.sort(key=lambda x: (len(x["text"]), x["id"]))
         say(f"new commits: {len(new_shas)}; candidates: {len(cands)}")
         save_state(state, sha)
         if cands:
