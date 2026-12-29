@@ -1,0 +1,26 @@
+name: watcher-tests
+
+on:
+  push:
+    branches:
+      - main
+      - fix/reduction-scan-reliability
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  python-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Compile watcher and tests
+        run: python -m compileall -q watch.py tests
+      - name: Run regression tests
+        run: python -m unittest discover -s tests -v
