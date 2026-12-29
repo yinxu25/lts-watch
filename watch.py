@@ -73,6 +73,7 @@ def say(s):
 def issue(title, body):
     st, d = req("POST", f"/repos/{SELF}/issues", {"title": title, "body": body[:60000]})
     say(f"issue -> {st} {d.get('html_url') if isinstance(d, dict) else d}")
+    return st in (200, 201)
 
 
 def claim_state(sid):
@@ -212,6 +213,8 @@ def save_state(state, sha):
     st, d = req("PUT", f"/repos/{SELF}/contents/state.json", body, token=GT)
     if st not in (200, 201):
         say(f"state save fail {st} {str(d)[:200]}")
+        return None
+    return (d.get("content") or {}).get("sha")
 
 
 def extract_h(text, base):
@@ -250,56 +253,120 @@ def interesting(t):
 
 def part2_new_reductions():
     state, sha = load_state()
-    state["last_run"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    since = state.get("since") or state["last_run"]
-    # paginate: a busy window can contain more than the first 100 commits
-    commits = []
-    st = 0
-    for page in range(1, 11):
-        st, page_commits = req("GET", f"/repos/{UP}/commits?path=reductions&since={since}&per_page=100&page={page}")
-        if not isinstance(page_commits, list) or not page_commits:
-            break
-        commits.extend(page_commits)
-        if len(page_commits) < 100:
-            break
+
+    pending = state.get("pending_report")
+    if pending:
+        if not issue(pending["title"], pending["body"]):
+            say("pending candidate report failed; cursor remains unchanged")
+            return 1
+        state["since"] = pending["next_since"]
+        state["seen"] = (state.get("seen", []) + pending["new_shas"])[-300:]
+        state.pop("pending_report", None)
+        state["last_run"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        return 0 if save_state(state, sha) else 1
+
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    since = state.get("since") or now
     seen = set(state.get("seen", []))
+    commits = []
+    page = 1
+
+    while True:
+        st, batch = req(
+            "GET",
+            f"/repos/{UP}/commits?path=reductions&since={urllib.parse.quote(since)}&per_page=100&page={page}"
+        )
+        if st != 200 or not isinstance(batch, list):
+            say(f"commit scan inconclusive on page {page}: HTTP {st}; cursor unchanged")
+            return 1
+        commits.extend(batch)
+        if len(batch) < 100:
+            break
+        page += 1
+        if page > 100:
+            say("commit scan exceeded 100-page safety limit; cursor unchanged")
+            return 1
+
     cands = []
     new_shas = []
-    if isinstance(commits, list) and commits:
-        for c in commits:
-            if c["sha"] in seen:
+    for c in commits:
+        commit_sha = c.get("sha")
+        if not commit_sha:
+            say("commit record missing SHA; cursor unchanged")
+            return 1
+        if commit_sha in seen:
+            continue
+        new_shas.append(commit_sha)
+        st2, detail = req("GET", f"/repos/{UP}/commits/{commit_sha}")
+        if st2 != 200 or not isinstance(detail, dict):
+            say(f"commit detail inconclusive for {commit_sha[:10]}: HTTP {st2}; cursor unchanged")
+            return 1
+
+        for changed in detail.get("files", []) or []:
+            filename = changed.get("filename", "")
+            if not (filename.startswith("reductions/") and filename.endswith(".lean")):
                 continue
-            new_shas.append(c["sha"])
-            st2, detail = req("GET", f"/repos/{UP}/commits/{c['sha']}")
-            if not isinstance(detail, dict):
+            if changed.get("status") == "removed":
                 continue
-            for f in detail.get("files", []) or []:
-                fn = f.get("filename", "")
-                if not (fn.startswith("reductions/") and fn.endswith(".lean")):
-                    continue
-                code, raw = req("GET", f"/repos/{UP}/contents/{fn}?ref={c['sha']}", raw=True)
-                if code != 200 or not isinstance(raw, str) or len(raw) < 10:
-                    continue
-                base = os.path.basename(fn)[:-5]
-                for sid, t in extract_h(raw, base):
-                    if interesting(t):
-                        cands.append({"id": sid, "text": t[:400], "commit": c["sha"], "msg": c["commit"]["message"].splitlines()[0][:100]})
-            state["seen"] = (state.get("seen", []) + [c["sha"]])[-300:]
-        newest = max(c["commit"]["committer"]["date"] for c in commits)
-        if newest > since:
-            state["since"] = newest
-        cands.sort(key=lambda x: (len(x["text"]), x["id"]))
-        say(f"new commits: {len(new_shas)}; candidates: {len(cands)}")
-        save_state(state, sha)
-        if cands:
-            body = "\n\n".join(f"**{x['id']}** (commit {x['commit'][:10]} {x['msg']})\n```\n{x['text']}\n```" for x in cands[:40])
-            issue(f"LTS candidate steps {state['last_run']}", body)
-    else:
-        say("no new reduction commits (status %s)" % st)
-    # persist the state on first run (sha None) or when anything new was seen
-    if sha is None or new_shas:
-        save_state(state, sha)
-    return 0
+            code, raw = req(
+                "GET",
+                f"/repos/{UP}/contents/{urllib.parse.quote(filename, safe='/')}?ref={commit_sha}",
+                raw=True
+            )
+            if code != 200 or not isinstance(raw, str) or len(raw) < 10:
+                say(f"file read inconclusive for {filename} at {commit_sha[:10]}: HTTP {code}; cursor unchanged")
+                return 1
+            base = os.path.basename(filename)[:-5]
+            for sid, text in extract_h(raw, base):
+                if interesting(text):
+                    message = (detail.get("commit", {}).get("message") or "").splitlines()
+                    cands.append({
+                        "id": sid,
+                        "text": text[:400],
+                        "commit": commit_sha,
+                        "msg": (message[0] if message else "")[:100],
+                    })
+
+    next_since = since
+    if commits:
+        dates = [c.get("commit", {}).get("committer", {}).get("date") for c in commits]
+        if any(not date for date in dates):
+            say("commit record missing committer date; cursor unchanged")
+            return 1
+        next_since = max(dates)
+
+    cands.sort(key=lambda item: (len(item["text"]), item["id"]))
+    say(f"new commits: {len(new_shas)}; candidates: {len(cands)}")
+
+    if cands:
+        body = "\n\n".join(
+            f"**{item['id']}** (commit {item['commit'][:10]} {item['msg']})\n{item['text']}"
+            for item in cands[:40]
+        )
+        title = f"LTS candidate steps through {next_since}"
+        state["pending_report"] = {
+            "title": title,
+            "body": body,
+            "next_since": next_since,
+            "new_shas": new_shas,
+        }
+        pending_sha = save_state(state, sha)
+        if not pending_sha:
+            say("could not persist pending report; cursor unchanged")
+            return 1
+        if not issue(title, body):
+            say("candidate issue creation failed; pending report retained for retry")
+            return 1
+        state["since"] = next_since
+        state["seen"] = (state.get("seen", []) + new_shas)[-300:]
+        state.pop("pending_report", None)
+        state["last_run"] = now
+        return 0 if save_state(state, pending_sha) else 1
+
+    state["since"] = next_since
+    state["seen"] = (state.get("seen", []) + new_shas)[-300:]
+    state["last_run"] = now
+    return 0 if save_state(state, sha) else 1
 
 
 def dispatch_next():
