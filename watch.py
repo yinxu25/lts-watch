@@ -74,6 +74,8 @@ def issue(title, body):
     st, d = req("POST", f"/repos/{SELF}/issues", {"title": title, "body": body[:60000]})
     say(f"issue -> {st} {d.get('html_url') if isinstance(d, dict) else d}")
 
+    return st in (200, 201)
+
 
 def submit(t):
     sid = t["id"]
@@ -320,7 +322,9 @@ def part2_new_reductions():
     say(f"new commits: {len(new_shas)}; candidates: {len(cands)}")
     if cands:
         body = "\n\n".join(f"**{x['id']}** (commit {x['commit'][:10]} {x['msg']})\n{x['text']}" for x in cands[:40])
-        issue(f"LTS candidate steps {state['last_run']}", body)
+        if not issue(f"LTS candidate steps {state['last_run']}", body):
+            say("candidate issue creation failed; state not advanced so candidates will be retried")
+            return 1
 
     # Persist only after the full scan succeeds and the report call is attempted.
     if commits:
