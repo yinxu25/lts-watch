@@ -213,8 +213,8 @@ def save_state(state, sha):
     st, d = req("PUT", f"/repos/{SELF}/contents/state.json", body, token=GT)
     if st not in (200, 201):
         say(f"state save fail {st} {str(d)[:200]}")
-        return False
-    return True
+        return None
+    return (d.get("content") or {}).get("sha")
 
 
 def extract_h(text, base):
@@ -350,7 +350,8 @@ def part2_new_reductions():
             "next_since": next_since,
             "new_shas": new_shas,
         }
-        if not save_state(state, sha):
+        pending_sha = save_state(state, sha)
+        if not pending_sha:
             say("could not persist pending report; cursor unchanged")
             return 1
         if not issue(title, body):
@@ -360,7 +361,7 @@ def part2_new_reductions():
         state["seen"] = (state.get("seen", []) + new_shas)[-300:]
         state.pop("pending_report", None)
         state["last_run"] = now
-        return 0 if save_state(state, None) else 1
+        return 0 if save_state(state, pending_sha) else 1
 
     state["since"] = next_since
     state["seen"] = (state.get("seen", []) + new_shas)[-300:]
